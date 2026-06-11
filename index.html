@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Flying Noggin</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; display: flex; flex-direction: column; justify-content: center; align-items: center; min-height: 100vh; font-family: Arial, sans-serif; overflow: hidden; }
+#cv { display: block; border-radius: 14px; border: 3px solid #3a8fd4; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 360, H = 620;
+cv.width = W; cv.height = H;
+
+function resize() {
+  const s = Math.min((window.innerWidth - 8) / W, (window.innerHeight - 8) / H, 1.6);
+  cv.style.width  = Math.floor(W * s) + 'px';
+  cv.style.height = Math.floor(H * s) + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── STATE ──
+let state = 'menu'; // menu | waiting | playing | dead | gameover | shop | lb | paying
+let hearts = 3, score = 0, meters = 0, best = 0;
+let frame = 0, totalFrames = 0; // totalFrames keeps counting across retries
+let spd = 2.3, pressing = false;
+let hitLock = false;
+let toastMsg = '', toastT = 0;
+let payData = null; // { amt, price, step: confirm|processing|success|failed }
+
+try {
+  
+  best   = parseInt(localStorage.getItem('fn_b') || '0');
+} catch(e) {}
+
+// Player
+const P = { x: 80, y: 300, vy: 0, w: 52, h: 52, face: 'normal' };
+let pipes = [], parts = [], clouds = [];
+let shake = 0, bgX = 0;
+
+for (let i = 0; i < 5; i++)
+  clouds.push({ x: i * 85, y: 45 + Math.random() * 110, w: 65 + Math.random() * 50, spd: 0.3 + Math.random() * 0.3 });
+
+function save() {
+  try { localStorage.setItem('fn_b', best); } catch(e) {}
+}
+function toast(m) { toastMsg = m; toastT = 160; }
+
+// ─────────────────────────────────────────────────────────────
+// STRIPE  –  real embedded checkout
+// Replace PUBLISHABLE_KEY with your live/test key.
+// You need a small backend endpoint POST /create-payment-intent
+// that returns { clientSecret }.
+// For demo purposes we open Stripe Checkout in a new tab pointing
+// to your payment link; replace PAYMENT_LINK_3 / PAYMENT_LINK_15
+// with your actual Stripe Payment Links.
+// ─────────────────────────────────────────────────────────────
+const STRIPE_PK = 'pk_test_REPLACE_ME';         // ← your Stripe publishable key
+const PAYMENT_LINK_3  = 'https://buy.stripe.com/REPLACE_LINK_3_HEARTS';   // $0.50 → 3 hearts
+const PAYMENT_LINK_15 = 'https://buy.stripe.com/REPLACE_LINK_15_HEARTS';  // $1.00 → 15 hearts
+
+// We embed a Stripe.js payment form inside the canvas overlay.
+// The <div id="stripe-mount"> sits on top of the canvas.
+let stripeInstance = null;
+let stripeElements = null;
+let stripeAmtPending = 0;
+
+function loadStripe(callback) {
+  if (window.Stripe) { callback(); return; }
+  const sc = document.createElement('script');
+  sc.src = 'https://js.stripe.com/v3/';
+  sc.onload = callback;
+  document.head.appendChild(sc);
+}
+
+// Payment overlay DOM elements
+const payOverlay = document.createElement('div');
+payOverlay.id = 'pay-overlay';
+payOverlay.style.cssText = `
+  display:none; position:fixed; inset:0; background:rgba(0,0,20,0.82);
+  justify-content:center; align-items:center; z-index:100;
+`;
+
+const payCard = document.createElement('div');
+payCard.style.cssText = `
+  background:#fff; border-radius:18px; padding:24px 22px 20px;
+  width:310px; max-width:92vw; box-shadow:0 8px 40px rgba(0,0,0,0.4);
+`;
+payCard.innerHTML = `
+  <div id="pay-title" style="font:bold 17px Arial;color:#222;margin-bottom:4px;text-align:center;"></div>
+  <div id="pay-sub"   style="font:13px Arial;color:#888;margin-bottom:16px;text-align:center;"></div>
+  <div id="stripe-mount" style="margin-bottom:14px;min-height:44px;"></div>
+  <div id="pay-err"   style="color:#e53935;font:12px Arial;margin-bottom:8px;min-height:16px;text-align:center;"></div>
+  <button id="pay-btn" style="width:100%;padding:13px;border:none;border-radius:11px;
+    background:linear-gradient(135deg,#43e97b,#27ae60);color:#fff;
+    font:bold 15px Arial;cursor:pointer;margin-bottom:8px;">Pay now</button>
+  <button id="pay-cancel" style="width:100%;padding:10px;border:none;border-radius:11px;
+    background:#f0f0f0;color:#666;font:bold 13px Arial;cursor:pointer;">Cancel</button>
+`;
+payOverlay.appendChild(payCard);
+document.body.appendChild(payOverlay);
+
+document.getElementById('pay-cancel').onclick = closePayOverlay;
+document.getElementById('pay-btn').onclick = submitStripePayment;
+
+function openPayOverlay(amt, price) {
+  stripeAmtPending = amt;
+  document.getElementById('pay-title').textContent = '❤️  +' + amt + ' hearts  —  $' + price.toFixed(2);
+  document.getElementById('pay-sub').textContent   = 'Secure payment via Stripe';
+  document.getElementById('pay-err').textContent   = '';
+  document.getElementById('pay-btn').textContent   = 'Pay $' + price.toFixed(2);
+  document.getElementById('stripe-mount').innerHTML = '<div style="color:#aaa;font:13px Arial;text-align:center;padding:12px 0;">Loading payment form…</div>';
+  payOverlay.style.display = 'flex';
+
+  loadStripe(() => {
+    if (!window.Stripe) {
+      document.getElementById('stripe-mount').innerHTML =
+        '<div style="color:#e53935;font:12px Arial;text-align:center;padding:8px 0;">Stripe failed to load. Check your connection.</div>';
+      return;
+    }
+    if (!stripeInstance) stripeInstance = Stripe(STRIPE_PK);
+
+    // Call YOUR backend to create a PaymentIntent and get clientSecret.
+    // Example Node.js backend (Express):
+    //   app.post('/create-payment-intent', async (req,res) => {
+    //     const pi = await stripe.paymentIntents.create({ amount: req.body.amount, currency:'usd' });
+    //     res.json({ clientSecret: pi.client_secret });
+    //   });
+    const amountCents = amt === 3 ? 50 : 100; // $0.50 or $1.00
+    fetch('/create-payment-intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount: amountCents, currency: 'usd', hearts: amt })
+    })
+    .then(r => r.json())
+    .then(data => {
+      if (!data.clientSecret) throw new Error('No clientSecret returned');
+      stripeElements = stripeInstance.elements({ clientSecret: data.clientSecret, appearance: { theme: 'stripe' } });
+      const paymentEl = stripeElements.create('payment');
+      document.getElementById('stripe-mount').innerHTML = '';
+      paymentEl.mount('#stripe-mount');
+    })
+    .catch(() => {
+      // Backend not connected yet — show demo mode notice
+      document.getElementById('stripe-mount').innerHTML = `
+        <div style="background:#fff8f0;border:1px solid #ffd0a0;border-radius:8px;padding:12px;font:12px Arial;color:#a05000;text-align:left;line-height:1.6;">
+          <b>🔧 Backend not connected yet</b><br>
+          To enable real payments:<br>
+          1. Set up a backend endpoint <code style="background:#eee;padding:1px 4px;border-radius:3px;">/create-payment-intent</code><br>
+          2. Replace <code style="background:#eee;padding:1px 4px;border-radius:3px;">STRIPE_PK</code> with your key<br><br>
+          <span style="color:#27ae60;font-weight:bold;">Demo: click Pay to simulate</span>
+        </div>`;
+      document.getElementById('pay-btn').onclick = () => simulateDemoPayment(amt);
+    });
+  });
+}
+
+function simulateDemoPayment(amt) {
+  document.getElementById('pay-btn').disabled = true;
+  document.getElementById('pay-btn').textContent = 'Processing…';
+  document.getElementById('pay-err').textContent = '';
+  setTimeout(() => {
+    hearts += amt; save();
+    closePayOverlay();
+    toast('✅ +' + amt + ' ❤️  added!');
+    if (state === "gameover" || state === "dead") { continueGame(); }
+  }, 1400);
+}
+
+async function submitStripePayment() {
+  if (!stripeElements) return;
+  const btn = document.getElementById('pay-btn');
+  btn.disabled = true; btn.textContent = 'Processing…';
+  document.getElementById('pay-err').textContent = '';
+
+  const { error } = await stripeInstance.confirmPayment({
+    elements: stripeElements,
+    confirmParams: { return_url: window.location.href + '?payment=success&hearts=' + stripeAmtPending },
+    redirect: 'if_required'
+  });
+
+  if (error) {
+    document.getElementById('pay-err').textContent = error.message;
+    btn.disabled = false;
+    btn.textContent = 'Try again';
+  } else {
+    hearts += stripeAmtPending; save();
+    closePayOverlay();
+    toast('✅ +' + stripeAmtPending + ' ❤️  added!');
+    if (state === "gameover" || state === "dead") { continueGame(); }
+  }
+}
+
+function closePayOverlay() {
+  payOverlay.style.display = 'none';
+  if (stripeElements) { try { stripeElements.getElement('payment').destroy(); } catch(e){} stripeElements = null; }
+  const btn = document.getElementById('pay-btn');
+  btn.disabled = false;
+  btn.onclick = submitStripePayment;
+}
+
+// Handle redirect back from Stripe
+try {
+  const urlP = new URLSearchParams(window.location.search);
+  if (urlP.get('payment') === 'success') {
+    const h = parseInt(urlP.get('hearts') || '0');
+    if (h > 0) { hearts += h; save(); toast('✅ +' + h + ' ❤️  added!'); }
+    history.replaceState({}, '', window.location.pathname);
+  }
+} catch(e) {}
+
+// ── INPUT ──
+let clickX = -999, clickY = -999;
+
+function getScaledPos(e) {
+  const r = cv.getBoundingClientRect();
+  const src = e.touches ? e.touches[0] : e;
+  return { x: (src.clientX - r.left) * (W / r.width), y: (src.clientY - r.top) * (H / r.height) };
+}
+
+function handleDown(e) {
+  if (e.type === 'touchstart') e.preventDefault();
+  const p = getScaledPos(e);
+  clickX = p.x; clickY = p.y;
+  pressing = true;
+  handleClick();
+}
+function handleUp(e) { if (e.type === 'touchend') e.preventDefault(); pressing = false; }
+
+cv.addEventListener('mousedown',  handleDown);
+cv.addEventListener('mouseup',    handleUp);
+cv.addEventListener('touchstart', handleDown, { passive: false });
+cv.addEventListener('touchend',   handleUp,   { passive: false });
+
+function inBox(x, y, w, h) { return clickX >= x && clickX <= x+w && clickY >= y && clickY <= y+h; }
+
+function handleClick() {
+  if (state === 'menu') {
+    if (inBox(70, 185, 220, 46)) { startGame(); return; }
+    if (inBox(70, 241, 220, 42)) { state = 'shop'; return; }
+    if (inBox(70, 293, 220, 42)) { state = 'lb'; return; }
+  }
+  else if (state === 'waiting') { state = 'playing'; }
+  else if (state === 'dead') {
+    if (inBox(80, 310, 200, 44)) { continueGame(); return; }  // Continue — no reset
+    if (inBox(80, 364, 200, 38)) { state = 'menu'; return; }
+  }
+  else if (state === 'gameover') {
+    if (inBox(80, 264, 200, 42)) { openPayOverlay(3, 0.50); return; }
+    if (inBox(80, 316, 200, 42)) { openPayOverlay(15, 1.00); return; }
+    if (inBox(80, 370, 200, 38)) { state = 'menu'; return; }
+  }
+  else if (state === 'shop') {
+    if (clickX>=30 && clickX<=W-30 && clickY>=165 && clickY<=233) { openPayOverlay(3, 0.50); return; }
+    if (clickX>=30 && clickX<=W-30 && clickY>=243 && clickY<=311) { openPayOverlay(15, 1.00); return; }
+    if (inBox(80, 340, 200, 38)) { state = 'menu'; return; }
+  }
+  else if (state === 'lb') {
+    if (inBox(80, 490, 200, 40)) { state = 'menu'; return; }
+  }
+}
+
+// ── GAME ──
+function startGame() {
+  hearts = 3;
+  // Full new game — reset everything
+  score = 0; meters = 0; frame = 0; totalFrames = 0; spd = 2.3; pressing = false;
+  P.y = 310; P.vy = 0; P.face = 'normal';
+  pipes = []; parts = []; shake = 0; bgX = 0; hitLock = false;
+  state = 'waiting';
+}
+
+function continueGame() {
+  // Continue after hit — keep score & meters, just clear pipes near player and reset position
+  P.y = 310; P.vy = 0; P.face = 'normal';
+  // Remove pipes that would immediately kill the player
+  pipes = pipes.filter(p => p.x > P.x + 120 || p.x + 54 < P.x - 60);
+  parts = []; shake = 0; hitLock = false;
+  state = 'playing';
+}
+
+function doHit() {
+  if (hitLock || (state !== 'playing')) return;
+  hitLock = true;
+  P.face = 'hit'; shake = 12;
+  hearts--; save();
+  spawnFire();
+  saveLB();
+  const next = hearts <= 0 ? 'gameover' : 'dead';
+  state = 'dying';
+  setTimeout(() => { state = next; hitLock = false; }, 900);
+}
+
+function update() {
+  frame++;
+  if (state === 'playing') totalFrames++;
+  bgX += spd * 0.38;
+  clouds.forEach(c => { c.x -= c.spd; if (c.x + c.w < 0) c.x = W + 10; });
+
+  if (state === 'waiting') { P.y = 310 + Math.sin(frame * 0.05) * 14; return; }
+  if (state !== 'playing') return;
+
+  meters = Math.floor(totalFrames * 0.1);
+
+  if (pressing) P.vy = Math.min(P.vy + 0.52, 7.5);
+  else          P.vy = Math.max(P.vy - 0.47, -8);
+  P.y += P.vy;
+
+  if (P.y < 18)     { P.y = 18; P.vy = 1; }
+  if (P.y > H - 52) { P.y = H - 52; doHit(); }
+
+  if (shake > 0) shake *= 0.8;
+  spd = 2.3 + Math.min(score * 0.065, 3.5);
+
+  const interval = Math.max(125, 255 - score * 4);
+  if (frame % interval === 0) {
+    const gap = Math.max(112, 178 - score * 2.5);
+    const th  = 55 + Math.random() * (H - gap - 120);
+    pipes.push({ x: W + 40, th, gap, ok: false });
+  }
+
+  for (let i = pipes.length - 1; i >= 0; i--) {
+    const p = pipes[i];
+    p.x -= spd;
+    if (p.x + 54 < 0) { pipes.splice(i, 1); continue; }
+    if (!p.ok && p.x + 54 < P.x) {
+      p.ok = true; score++;
+      if (score > best) { best = score; save(); }
+      spawnStars();
+    }
+    const dx = p.x - (P.x + P.w / 2);
+    P.face = (dx > 0 && dx < 115) ? 'surprise' : 'normal';
+    const px = P.x + 7, py = P.y + 7, pw = P.w - 14, ph = P.h - 14;
+    if (px + pw > p.x && px < p.x + 54 && (py < p.th || py + ph > p.th + p.gap)) {
+      doHit(); break;
+    }
+  }
+
+  parts = parts.filter(p => {
+    p.x += p.vx; p.y += p.vy;
+    if (p.gy) p.vy += p.gy;
+    return --p.life > 0;
+  });
+}
+
+function spawnStars() {
+  const em = ['⭐','✨','💫'];
+  for (let i = 0; i < 5; i++)
+    parts.push({ x: P.x+26, y: P.y, vx: (Math.random()-0.5)*3, vy: -1.5-Math.random()*2, life: 32, type: 'emoji', e: em[i%3] });
+}
+
+function spawnFire() {
+  const pp = pipes.find(p => Math.abs(p.x - P.x) < 90);
+  const fx = pp ? pp.x + 27 : P.x + 26, fy = P.y + 26;
+  const cols = ['#ff4400','#ff8800','#ffcc00','#ff2244','#ffaa00'];
+  for (let i = 0; i < 32; i++) {
+    const a = Math.random()*Math.PI*2, s = 2+Math.random()*5;
+    parts.push({ x:fx, y:fy, vx:Math.cos(a)*s, vy:Math.sin(a)*s-1.5,
+      life:40+Math.random()*15, type:'fire', r:4+Math.random()*8,
+      c:cols[Math.floor(Math.random()*cols.length)], gy:0.09 });
+  }
+  for (let i = 0; i < 3; i++)
+    parts.push({ x:fx, y:fy, vx:0, vy:0, life:28+i*8, type:'ring', r:12, grow:5+i*3, c:'rgba(255,140,0,0.5)' });
+}
+
+// ── LEADERBOARD ──
+function saveLB() {
+  try {
+    let lb = JSON.parse(localStorage.getItem('fn_lb') || '[]');
+    lb.push({ score, meters, d: new Date().toLocaleDateString('en') });
+    lb.sort((a,b) => b.score - a.score);
+    localStorage.setItem('fn_lb', JSON.stringify(lb.slice(0, 8)));
+  } catch(e) {}
+}
+function getLB() { try { return JSON.parse(localStorage.getItem('fn_lb') || '[]'); } catch(e) { return []; } }
+
+// ── DRAW HELPERS ──
+function rr(x, y, w, h, r, fill, stroke, lw) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+  if (fill)   { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw||1; ctx.stroke(); }
+}
+
+function drawBtn(label, x, y, w, h, c1, c2) {
+  const g = ctx.createLinearGradient(x, y, x, y+h);
+  g.addColorStop(0, c1); g.addColorStop(1, c2);
+  rr(x, y, w, h, 11, g, 'rgba(0,0,0,0.18)', 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.13)';
+  ctx.beginPath(); ctx.roundRect(x+3, y+h, w-6, 4, [0,0,3,3]); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center';
+  ctx.fillText(label, x + w/2, y + h/2 + 5);
+}
+
+function overlay(a) {
+  ctx.fillStyle = 'rgba(0,20,60,' + (a||0.58) + ')';
+  ctx.fillRect(0, 0, W, H);
+}
+
+// ── ROBLOX HEAD (matches uploaded image) ──
+function drawRobloxHead(cx, cy, s, face) {
+  s = s || 1;
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  const hw = 26*s, hh = 26*s;
+
+  // Hair — dark brown blocky top
+  ctx.fillStyle = '#3d2200';
+  ctx.fillRect(-hw, -hh, hw*2, 13*s);
+  ctx.fillStyle = '#2a1600';
+  ctx.fillRect(-hw,       -hh, 5*s,  15*s);
+  ctx.fillRect(-hw+14*s,  -hh, 4*s,  11*s);
+  ctx.fillRect(hw-9*s,    -hh, 9*s,  10*s);
+  ctx.fillRect(-hw+6*s,   -hh, 6*s,   8*s);
+  // Hair highlight
+  ctx.fillStyle = '#5a3410';
+  ctx.fillRect(-hw+2*s,  -hh+1*s, 3*s, 5*s);
+  ctx.fillRect(hw-14*s,  -hh+1*s, 4*s, 4*s);
+
+  // Face body — orange-yellow
+  ctx.fillStyle = '#E8A020';
+  ctx.fillRect(-hw, -hh+11*s, hw*2, hh*2 - 11*s);
+  // Lighter top-face highlight band
+  ctx.fillStyle = '#F2B535';
+  ctx.fillRect(-hw+2*s, -hh+13*s, hw*2-4*s, 12*s);
+  // Chin darker
+  ctx.fillStyle = '#CF8E14';
+  ctx.fillRect(-hw, hh-9*s, hw*2, 9*s);
+
+  // Pixel grid (Roblox texture)
+  ctx.strokeStyle = 'rgba(0,0,0,0.07)'; ctx.lineWidth = 0.8*s;
+  for (let i = -hw+8*s; i < hw; i += 8*s) {
+    ctx.beginPath(); ctx.moveTo(i, -hh+11*s); ctx.lineTo(i, hh); ctx.stroke();
+  }
+  for (let j = -hh+16*s; j < hh; j += 8*s) {
+    ctx.beginPath(); ctx.moveTo(-hw, j); ctx.lineTo(hw, j); ctx.stroke();
+  }
+
+  // Outer border
+  ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 2*s;
+  ctx.strokeRect(-hw, -hh, hw*2, hh*2);
+  // Hair border
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 1*s;
+  ctx.strokeRect(-hw, -hh, hw*2, 13*s);
+
+  // ── FACES ──
+  if (face === 'normal') {
+    // Left eye socket
+    ctx.fillStyle = '#1a1000';
+    ctx.fillRect(-18*s, -9*s, 12*s, 11*s);
+    ctx.fillStyle = '#050200';
+    ctx.fillRect(-16*s, -7*s, 8*s, 8*s);
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.fillRect(-15*s, -6*s, 3*s, 3*s);
+    // Right eye socket
+    ctx.fillStyle = '#1a1000';
+    ctx.fillRect(6*s, -9*s, 12*s, 11*s);
+    ctx.fillStyle = '#050200';
+    ctx.fillRect(8*s, -7*s, 8*s, 8*s);
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.fillRect(9*s, -6*s, 3*s, 3*s);
+    // Nose
+    ctx.fillStyle = '#B87810';
+    ctx.fillRect(-4*s, 1*s, 8*s, 7*s);
+    ctx.fillStyle = '#9A6208';
+    ctx.fillRect(-3*s, 2*s, 6*s, 5*s);
+    // Mouth
+    ctx.fillStyle = '#7a4400';
+    ctx.fillRect(-8*s, 11*s, 16*s, 4*s);
+    ctx.fillStyle = '#4a2800';
+    ctx.fillRect(-6*s, 12*s, 12*s, 2*s);
+
+  } else if (face === 'surprise') {
+    // Wide eyes
+    ctx.fillStyle = '#fff8e0';
+    ctx.fillRect(-21*s, -14*s, 15*s, 15*s);
+    ctx.fillRect(6*s,   -14*s, 15*s, 15*s);
+    ctx.fillStyle = '#050200';
+    ctx.fillRect(-18*s, -11*s, 9*s, 9*s);
+    ctx.fillRect(9*s,   -11*s, 9*s, 9*s);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillRect(-17*s, -10*s, 3*s, 3*s);
+    ctx.fillRect(10*s,  -10*s, 3*s, 3*s);
+    // Raised eyebrows
+    ctx.fillStyle = '#2a1600';
+    ctx.fillRect(-21*s, -18*s, 15*s, 3*s);
+    ctx.fillRect(6*s,   -18*s, 15*s, 3*s);
+    // Nose
+    ctx.fillStyle = '#9A6208';
+    ctx.fillRect(-4*s, 1*s, 8*s, 6*s);
+    // Open O mouth
+    ctx.fillStyle = '#3a1800';
+    ctx.fillRect(-8*s, 11*s, 16*s, 10*s);
+    ctx.fillStyle = '#cc3355';
+    ctx.fillRect(-5*s, 13*s, 10*s, 6*s);
+    // Sweat drop
+    ctx.fillStyle = '#74c8f5';
+    ctx.fillRect(hw-7*s, -hh+14*s, 4*s, 7*s);
+    ctx.fillRect(hw-6*s, -hh+20*s, 2*s, 3*s);
+
+  } else { // hit — X eyes
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 2.5*s;
+    ctx.beginPath(); ctx.moveTo(-19*s,-11*s); ctx.lineTo(-9*s,-1*s);  ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-19*s,-1*s);  ctx.lineTo(-9*s,-11*s); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9*s,-11*s);   ctx.lineTo(19*s,-1*s);  ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9*s,-1*s);    ctx.lineTo(19*s,-11*s); ctx.stroke();
+    // Nose
+    ctx.fillStyle = '#9A6208';
+    ctx.fillRect(-4*s, 1*s, 8*s, 6*s);
+    // Wavy mouth
+    ctx.strokeStyle = '#5a3000'; ctx.lineWidth = 2.5*s;
+    ctx.beginPath();
+    ctx.moveTo(-10*s, 13*s);
+    ctx.bezierCurveTo(-6*s,10*s, -2*s,16*s, 0,13*s);
+    ctx.bezierCurveTo(2*s,10*s, 6*s,16*s, 10*s,13*s);
+    ctx.stroke();
+    // Red cheeks
+    ctx.fillStyle = 'rgba(255,60,60,0.28)';
+    ctx.beginPath(); ctx.ellipse(-hw+6*s, 5*s, 8*s, 6*s, 0,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(hw-6*s,  5*s, 8*s, 6*s, 0,0,Math.PI*2); ctx.fill();
+    ctx.font = (11*s)+'px Arial'; ctx.textAlign='center';
+    ctx.fillText('💫', -hw-5*s, -hh+3*s);
+    ctx.fillText('⭐',  hw+5*s, -hh+3*s);
+  }
+
+  ctx.restore();
+}
+
+// ── BACKGROUND ──
+function drawBG() {
+  const sky = ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,'#5bb8f5'); sky.addColorStop(1,'#cdeeff');
+  ctx.fillStyle = sky; ctx.fillRect(0,0,W,H);
+  clouds.forEach(c => {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    const r = c.w * 0.22;
+    ctx.beginPath();
+    ctx.arc(c.x+r,        c.y+r,      r,     0, Math.PI*2);
+    ctx.arc(c.x+c.w*0.38, c.y+r*0.65, r*1.2, 0, Math.PI*2);
+    ctx.arc(c.x+c.w*0.68, c.y+r*0.72, r*1.1, 0, Math.PI*2);
+    ctx.arc(c.x+c.w-r,    c.y+r,      r,     0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.fillStyle = '#7ec850'; ctx.fillRect(0, H-38, W, 38);
+  ctx.fillStyle = '#5aab2e';
+  for (let i = 0; i < 8; i++) { const bx = ((i*80 - bgX%80) + W*2)%W; ctx.fillRect(bx, H-38, 55, 8); }
+}
+
+function drawPipe(p) {
+  const cw=52, capH=20, capX=p.x-2, capW=58;
+  ctx.fillStyle='#2ecc40'; ctx.fillRect(p.x,0,cw,p.th);
+  ctx.fillStyle='#5dea6c'; ctx.fillRect(p.x+5,0,10,p.th-capH);
+  ctx.fillStyle='#27ae36'; ctx.fillRect(capX,p.th-capH,capW,capH);
+  ctx.fillStyle='#67f576'; ctx.fillRect(capX+5,p.th-capH+3,8,capH-6);
+  ctx.strokeStyle='rgba(0,0,0,0.18)'; ctx.lineWidth=1.5;
+  ctx.strokeRect(p.x,0,cw,p.th); ctx.strokeRect(capX,p.th-capH,capW,capH);
+
+  const by=p.th+p.gap;
+  ctx.fillStyle='#2ecc40'; ctx.fillRect(p.x,by,cw,H-by);
+  ctx.fillStyle='#5dea6c'; ctx.fillRect(p.x+5,by+capH,10,H-by-capH);
+  ctx.fillStyle='#27ae36'; ctx.fillRect(capX,by,capW,capH);
+  ctx.fillStyle='#67f576'; ctx.fillRect(capX+5,by+3,8,capH-6);
+  ctx.strokeStyle='rgba(0,0,0,0.18)'; ctx.lineWidth=1.5;
+  ctx.strokeRect(p.x,by,cw,H-by); ctx.strokeRect(capX,by,capW,capH);
+}
+
+function drawParts() {
+  parts.forEach(p => {
+    ctx.save();
+    if (p.type==='ring') {
+      p.r += p.grow;
+      ctx.globalAlpha=Math.max(0,p.life/40);
+      ctx.strokeStyle=p.c; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.stroke();
+    } else if (p.type==='emoji') {
+      ctx.globalAlpha=Math.max(0,p.life/32);
+      ctx.font='16px Arial'; ctx.textAlign='center';
+      ctx.fillText(p.e,p.x,p.y);
+    } else {
+      ctx.globalAlpha=Math.max(0,p.life/55);
+      ctx.fillStyle=p.c;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  });
+}
+
+function drawHUD() {
+  rr(8, 8, 148, 50, 10, 'rgba(0,0,0,0.42)');
+  ctx.fillStyle='#fff'; ctx.font='bold 13px Arial'; ctx.textAlign='left';
+  ctx.fillText('🏁 '+score+' pipes',   16, 27);
+  ctx.fillText('📏 '+meters+' m',      16, 47);
+  // Hearts — always show current count (max display 5, scrolling)
+  const displayH = Math.min(hearts, 5);
+  for (let i = 0; i < 3; i++) {
+    ctx.globalAlpha = i < displayH ? 1 : 0.18;
+    ctx.font='20px Arial'; ctx.textAlign='center';
+    ctx.fillText('❤️', W-18-i*26, 30);
+  }
+  // If >3 show +N
+  if (hearts > 3) {
+    ctx.globalAlpha = 1;
+    ctx.fillStyle='#fff'; ctx.font='bold 11px Arial'; ctx.textAlign='center';
+    rr(W-88, 16, 32, 18, 5, 'rgba(220,50,50,0.85)');
+    ctx.fillText('+' + (hearts-3), W-72, 29);
+  }
+  ctx.globalAlpha=1;
+}
+
+// ── SCREENS ──
+function drawMenu() {
+  overlay(0.52);
+  rr(20, 28, W-40, 122, 16, 'rgba(255,255,255,0.96)');
+  ctx.fillStyle='#e53935'; ctx.font='bold 30px Arial'; ctx.textAlign='center';
+  ctx.fillText('🧱 FLYING NOGGIN', W/2, 74);
+  ctx.fillStyle='#555'; ctx.font='bold 13px Arial';
+  ctx.fillText('The Ultimate Noggin Adventure', W/2, 98);
+  ctx.fillStyle='#aaa'; ctx.font='13px Arial';
+  ctx.fillText('❤️  Hearts: '+hearts, W/2, 124);
+
+  drawBtn('▶  PLAY',        70, 185, 220, 46, '#43e97b', '#27ae60');
+  drawBtn('🛍  SHOP',       70, 241, 220, 42, '#f7971e', '#e65c00');
+  drawBtn('🏆  LEADERBOARD',70, 293, 220, 42, '#7f7fd5', '#4a47a3');
+
+  ctx.fillStyle='rgba(255,255,255,0.45)'; ctx.font='11px Arial'; ctx.textAlign='center';
+  ctx.fillText('Tap PLAY or touch screen to start', W/2, 352);
+}
+
+function drawWaiting() {
+  rr(W/2-120, H-158, 240, 60, 12, 'rgba(255,255,255,0.93)');
+  ctx.fillStyle='#333'; ctx.font='bold 15px Arial'; ctx.textAlign='center';
+  ctx.fillText('👆 Tap to fly!', W/2, H-130);
+  ctx.fillStyle='#888'; ctx.font='12px Arial';
+  ctx.fillText('Hold = go down  •  Release = go up', W/2, H-110);
+}
+
+function drawDead() {
+  overlay(0.55);
+  rr(20, 90, W-40, 320, 18, 'rgba(255,255,255,0.97)');
+  const cx = W/2;
+  ctx.font='34px Arial'; ctx.textAlign='center'; ctx.fillText('💥', cx, 134);
+  ctx.fillStyle='#e53935'; ctx.font='bold 20px Arial'; ctx.fillText('Ouch!', cx, 166);
+
+  ctx.font='bold 40px Arial'; ctx.fillStyle='#222';
+  ctx.fillText(score,  cx-55, 218); ctx.fillText(meters, cx+55, 218);
+  ctx.fillStyle='#aaa'; ctx.font='12px Arial';
+  ctx.fillText('PIPES', cx-55, 238); ctx.fillText('METERS', cx+55, 238);
+
+  if (score > 0 && score === best) {
+    ctx.fillStyle='#ff6d00'; ctx.font='bold 15px Arial'; ctx.fillText('🎉 NEW RECORD!', cx, 264);
+  } else {
+    ctx.fillStyle='#aaa'; ctx.font='13px Arial'; ctx.fillText('Best: '+best+' pipes', cx, 264);
+  }
+  ctx.fillStyle='#888'; ctx.font='13px Arial'; ctx.fillText('❤️  Hearts left: '+hearts, cx, 285);
+
+  drawBtn('▶  Continue',  80, 310, 200, 44, '#43e97b', '#27ae60');
+  drawBtn('🏠  Menu',     80, 364, 200, 38, '#667eea', '#4a47a3');
+}
+
+function drawGameOver() {
+  overlay(0.55);
+  rr(20, 72, W-40, 358, 18, 'rgba(255,255,255,0.97)');
+  const cx = W/2;
+  ctx.font='34px Arial'; ctx.textAlign='center'; ctx.fillText('💔', cx, 114);
+  ctx.fillStyle='#e53935'; ctx.font='bold 19px Arial'; ctx.fillText('No hearts left!', cx, 148);
+
+  ctx.font='bold 38px Arial'; ctx.fillStyle='#222';
+  ctx.fillText(score,  cx-55, 198); ctx.fillText(meters, cx+55, 198);
+  ctx.fillStyle='#aaa'; ctx.font='12px Arial';
+  ctx.fillText('PIPES', cx-55, 218); ctx.fillText('METERS', cx+55, 218);
+  ctx.fillStyle='#e53935'; ctx.font='bold 13px Arial';
+  ctx.fillText('Buy hearts to keep flying!', cx, 244);
+
+  drawBtn('❤️  3 hearts  —  $0.50',  80, 264, 200, 42, '#ff6b6b', '#c0392b');
+  drawBtn('❤️  15 hearts  —  $1.00', 80, 316, 200, 42, '#ee0979', '#b91d73');
+  drawBtn('🏠  Menu',                80, 370, 200, 38, '#667eea', '#4a47a3');
+}
+
+function drawShop() {
+  overlay(0.55);
+  rr(20, 85, W-40, 300, 18, 'rgba(255,255,255,0.97)');
+  const cx = W/2;
+  ctx.fillStyle='#333'; ctx.font='bold 22px Arial'; ctx.textAlign='center';
+  ctx.fillText('🛍  Heart Shop', cx, 126);
+  ctx.fillStyle='#888'; ctx.font='13px Arial'; ctx.fillText('You have: '+hearts+' ❤️', cx, 150);
+
+  rr(30, 165, W-60, 68, 12, '#fff8f8', '#ffcccc', 1);
+  ctx.fillStyle='#333'; ctx.font='bold 15px Arial'; ctx.textAlign='left';
+  ctx.fillText('❤️  3 hearts', 48, 193);
+  ctx.fillStyle='#888'; ctx.font='12px Arial'; ctx.fillText('+3 lives', 48, 211);
+  drawBtn('$0.50', W-128, 172, 90, 36, '#ff6b6b', '#c0392b');
+
+  rr(30, 243, W-60, 68, 12, '#fff5ff', '#f0c0ff', 1);
+  ctx.fillStyle='#333'; ctx.font='bold 15px Arial'; ctx.textAlign='left';
+  ctx.fillText('❤️  15 hearts', 48, 271);
+  ctx.fillStyle='#e53935'; ctx.font='bold 11px Arial'; ctx.fillText('★ BEST VALUE', 48, 287);
+  drawBtn('$1.00', W-128, 250, 90, 36, '#ee0979', '#b91d73');
+
+  ctx.fillStyle='#bbb'; ctx.font='11px Arial'; ctx.textAlign='center';
+  ctx.fillText('Secure payments via Stripe ✅', cx, 325);
+  drawBtn('← Back', 80, 340, 200, 38, '#667eea', '#4a47a3');
+}
+
+// Fix: shop back button at 340
+// handleClick shop already: inBox(80, 320, ...) — update:
+// Already set to 320 above in handleClick, let me not re-do sed, already correct in source
+
+function drawLeaderboard() {
+  overlay(0.55);
+  rr(20, 58, W-40, 464, 18, 'rgba(255,255,255,0.97)');
+  const cx=W/2, lb=getLB();
+  ctx.fillStyle='#333'; ctx.font='bold 22px Arial'; ctx.textAlign='center';
+  ctx.fillText('🏆  Leaderboard', cx, 98);
+  const medals=['🥇','🥈','🥉'];
+  if (!lb.length) {
+    ctx.fillStyle='#bbb'; ctx.font='14px Arial'; ctx.fillText('No records yet — play!', cx, 200);
+  } else {
+    lb.slice(0,7).forEach((e,i) => {
+      const ry = 114+i*48;
+      rr(30,ry,W-60,40,10,i===0?'#fff9c4':'#f9f9f9');
+      ctx.fillStyle='#333'; ctx.font='bold 14px Arial'; ctx.textAlign='left';
+      ctx.fillText((medals[i]||('#'+(i+1)))+' '+e.score+' pipes', 46, ry+16);
+      ctx.fillStyle='#666'; ctx.font='12px Arial'; ctx.fillText(e.meters+'m', 46, ry+32);
+      ctx.fillStyle='#bbb'; ctx.font='11px Arial'; ctx.textAlign='right'; ctx.fillText(e.d, W-38, ry+26);
+    });
+  }
+  drawBtn('← Back', 80, 492, 200, 38, '#667eea', '#4a47a3');
+}
+
+function drawToast() {
+  if (toastT <= 0) return;
+  toastT--;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, toastT/20);
+  rr(W/2-95, 54, 190, 34, 10, 'rgba(0,0,0,0.84)');
+  ctx.fillStyle='#fff'; ctx.font='bold 13px Arial'; ctx.textAlign='center';
+  ctx.fillText(toastMsg, W/2, 76);
+  ctx.restore();
+}
+
+// ── MAIN LOOP ──
+function tick() {
+  update();
+
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
+
+  drawBG();
+  pipes.forEach(drawPipe);
+
+  // Player
+  ctx.save();
+  const hx = P.x + P.w/2, hy = P.y + P.h/2;
+  if (state==='playing'||state==='dying') {
+    ctx.translate(hx,hy); ctx.rotate(Math.max(-0.35,Math.min(0.35,P.vy*0.04))); ctx.translate(-hx,-hy);
+  }
+  if (state==='waiting') {
+    ctx.translate(hx,hy); ctx.rotate(Math.sin(frame*0.05)*0.07); ctx.translate(-hx,-hy);
+  }
+  ctx.fillStyle='rgba(0,0,0,0.09)';
+  ctx.beginPath(); ctx.ellipse(hx, P.y+P.h+4, 16, 5, 0,0,Math.PI*2); ctx.fill();
+  drawRobloxHead(hx, hy, 1.0, P.face);
+  ctx.restore();
+
+  drawParts();
+  ctx.restore();
+
+  if (state==='playing'||state==='waiting'||state==='dying') drawHUD();
+  if      (state==='menu')     drawMenu();
+  else if (state==='waiting')  drawWaiting();
+  else if (state==='dead')     drawDead();
+  else if (state==='gameover') drawGameOver();
+  else if (state==='shop')     drawShop();
+  else if (state==='lb')       drawLeaderboard();
+
+  drawToast();
+  requestAnimationFrame(tick);
+}
+
+tick();
+</script>
+</body>
+</html>
